@@ -12,6 +12,7 @@ interface Props {
   strategies: StrategyOption[]
   onManageStrategies: () => void
   isLive: boolean
+  allowLiveEdits: boolean
   onSave: () => void
   saving: boolean
   universes: SelectOption[]
@@ -336,6 +337,7 @@ export default function StrategyForm({
   strategies,
   onManageStrategies,
   isLive,
+  allowLiveEdits,
   onSave,
   saving,
   universes,
@@ -396,10 +398,11 @@ export default function StrategyForm({
       <button
         type="button"
         onClick={isLive ? handleSaveLive : handleSaveSim}
-        disabled={isLive ? saving : loading}
-        className="btn-save justify-center py-1.5 px-4 text-xs font-bold transition-all"
+        disabled={saving || loading || (isLive && !allowLiveEdits)}
+        title={isLive && !allowLiveEdits ? 'Live strategy edits are disabled by server policy (ALLOW_LIVE_STRATEGY_EDITS=false)' : undefined}
+        className="btn-save justify-center py-1.5 px-4 text-xs font-bold transition-all disabled:opacity-50"
       >
-        {(isLive ? saving : loading) ? (
+        {saving ? (
           <>
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
             Saving…
@@ -570,9 +573,11 @@ export default function StrategyForm({
               <label className="label mb-1.5">Max Holdings</label>
               <input
                 type="number"
+                min={1}
+                max={500}
                 value={config.holdings}
                 disabled={readOnly}
-                onChange={(e) => set('holdings', parseInt(e.target.value) || 0)}
+                onChange={(e) => set('holdings', Math.max(1, Math.min(500, parseInt(e.target.value, 10) || 1)))}
                 className={`input-base ${readOnly ? 'bg-slate-50 text-slate-400 dark:bg-slate-900 mt-auto' : 'mt-auto'}`}
               />
             </div>

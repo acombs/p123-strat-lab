@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { BacktestResult, StrategyConfig } from '../../types'
 import Spinner from '../Spinner'
 import AnnualReturnsChart from './AnnualReturnsChart'
@@ -36,6 +36,25 @@ const TABS: { key: ChartTab; label: string }[] = [
 
 export default function Results({ result, loading, config }: Props) {
   const [activeTab, setActiveTab] = useState<ChartTab>('equity')
+  // Keep visited data-fetching tabs mounted across tab switches (avoids
+  // unmounting active perturbation pollers and prevents re-fetching trades/MC/attribution).
+  const [mountedTabs, setMountedTabs] = useState<Set<ChartTab>>(() => new Set(['equity']))
+
+  const selectTab = (tab: ChartTab) => {
+    setActiveTab(tab)
+    setMountedTabs((prev) => (prev.has(tab) ? prev : new Set(prev).add(tab)))
+  }
+
+  // When a brand-new backtest result arrives, reset result-scoped lazy tabs
+  // (preserve 'perturbations' if already mounted so any active job poller keeps running).
+  useEffect(() => {
+    setMountedTabs((prev) => {
+      const next = new Set<ChartTab>([activeTab])
+      if (prev.has('perturbations')) next.add('perturbations')
+      return next
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [result])
 
   if (loading) {
     return (
@@ -45,9 +64,8 @@ export default function Results({ result, loading, config }: Props) {
     )
   }
 
-  // No result: still render the tab bar so saved perturbation jobs are
-  // viewable without paying for a fresh backtest; every other tab shows the
-  // empty-state hint.
+  // No result yet: render empty-state hint for result-dependent tabs, while
+  // keeping PerturbationsPanel mounted (hidden) once visited so active pollers survive tab switches.
   if (!result && activeTab !== 'perturbations') {
     return (
       <div className="card flex min-h-[480px] flex-col">
@@ -55,7 +73,7 @@ export default function Results({ result, loading, config }: Props) {
           {TABS.map(({ key, label }) => (
             <button
               key={key}
-              onClick={() => setActiveTab(key)}
+              onClick={() => selectTab(key)}
               className={activeTab === key ? 'tab-btn-active' : 'tab-btn'}
             >
               {label}
@@ -78,6 +96,9 @@ export default function Results({ result, loading, config }: Props) {
             </p>
           </div>
         </div>
+        {mountedTabs.has('perturbations') && (
+          <div className="hidden"><PerturbationsPanel config={config} /></div>
+        )}
       </div>
     )
   }
@@ -96,7 +117,7 @@ export default function Results({ result, loading, config }: Props) {
             {TABS.map(({ key, label }) => (
               <button
                 key={key}
-                onClick={() => setActiveTab(key)}
+                onClick={() => selectTab(key)}
                 className={activeTab === key ? 'tab-btn-active' : 'tab-btn'}
               >
                 {label}
@@ -157,40 +178,40 @@ export default function Results({ result, loading, config }: Props) {
                 <AnnualReturnsChart data={annualReturns} />
               </div>
             )}
-            {activeTab === 'monte-carlo' && (
-              <div>
+            {mountedTabs.has('monte-carlo') && (
+              <div className={activeTab === 'monte-carlo' ? '' : 'hidden'}>
                 <p className="mb-3 text-xs text-[var(--text-muted)]">
                   What could the future look like if returns resemble this backtest? Block-bootstrapped paths from the daily returns.
                 </p>
                 <MonteCarloPanel curve={equityCurve} simId={result?.runSimId} />
               </div>
             )}
-            {activeTab === 'robustness' && (
-              <div>
+            {mountedTabs.has('robustness') && (
+              <div className={activeTab === 'robustness' ? '' : 'hidden'}>
                 <p className="mb-3 text-xs text-[var(--text-muted)]">
                   Start-date sensitivity — every possible investment window inside the backtest
                 </p>
                 <RobustnessPanel curve={equityCurve} />
               </div>
             )}
-            {activeTab === 'attribution' && (
-              <div>
+            {mountedTabs.has('attribution') && (
+              <div className={activeTab === 'attribution' ? '' : 'hidden'}>
                 <p className="mb-3 text-xs text-[var(--text-muted)]">
                   Alpha or repackaged beta? Daily excess returns regressed on Fama-French factors (CAPM → FF5+Mom).
                 </p>
                 <AttributionPanel curve={equityCurve} />
               </div>
             )}
-            {activeTab === 'perturbations' && (
-              <div>
+            {mountedTabs.has('perturbations') && (
+              <div className={activeTab === 'perturbations' ? '' : 'hidden'}>
                 <p className="mb-3 text-xs text-[var(--text-muted)]">
                   Parameter sensitivity — is the current config a robust plateau or a fitted peak?
                 </p>
                 <PerturbationsPanel config={config} />
               </div>
             )}
-            {activeTab === 'trades' && (
-              <div>
+            {mountedTabs.has('trades') && (
+              <div className={activeTab === 'trades' ? '' : 'hidden'}>
                 <p className="mb-3 text-xs text-[var(--text-muted)]">
                   Transactions recorded by the simulation run
                 </p>

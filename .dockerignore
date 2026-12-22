@@ -35,3 +35,6 @@ backend/compare_dumps.py
 backend/compare_summary_details.py
 backend/get_swagger.py
 backend/p123_openapi.txt
+backend/tests/
+tests/
+**/.pytest_cache

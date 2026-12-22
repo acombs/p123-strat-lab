@@ -275,7 +275,15 @@ export default function PerturbationsPanel({ config }: Props) {
   }
 
   async function cancel() {
-    try { await fetch('/api/perturb/cancel', { method: 'POST' }) } catch { /* ignore */ }
+    try {
+      const resp = await fetch('/api/perturb/cancel', { method: 'POST' })
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({ detail: resp.statusText }))
+        setError(err.detail || 'Failed to cancel perturbation job')
+      }
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to cancel perturbation job')
+    }
     fetchStatus()
   }
 
@@ -493,8 +501,8 @@ export default function PerturbationsPanel({ config }: Props) {
           )}
           <div>
             <label className="label mb-1">Halt if credits fall below</label>
-            <input type="number" min={0} value={quotaFloor}
-                   onChange={(e) => setQuotaFloor(Math.max(0, Number(e.target.value) || 0))}
+            <input type="number" min={100} value={quotaFloor}
+                   onChange={(e) => setQuotaFloor(Math.max(100, Number(e.target.value) || 100))}
                    className="select-base w-28" />
           </div>
         </div>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import Header from './components/Header'
 import StrategyForm, { hasUnsavedChanges } from './components/StrategyForm'
 import Results from './components/Results'
@@ -32,7 +32,11 @@ export function normalizeConfig(cfg: any): StrategyConfig {
 }
 
 function today() {
-  return new Date().toISOString().slice(0, 10)
+  const d = new Date()
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
 }
 
 const DEFAULT_CONFIG: StrategyConfig = {
@@ -80,8 +84,10 @@ export default function App() {
 
   const [strategies, setStrategies] = useState<StrategyOption[]>([])
   const [universes, setUniverses] = useState<SelectOption[]>([])
+  const [allowLiveEdits, setAllowLiveEdits] = useState(false)
   const [quota, setQuota] = useState<QuotaInfo | null>(null)
   const [history, setHistory] = useState<RunHistoryEntry[]>(loadHistory)
+  const skipNextStrategyFetchRef = useRef(false)
 
   const selectedStrategy = strategies.find((s) => s.value === config.strategyId)
   const isLive = selectedStrategy ? selectedStrategy.isLive : false
@@ -167,6 +173,9 @@ export default function App() {
       if (Array.isArray(data.universes)) {
         setUniverses(data.universes)
       }
+      if (typeof data.allowLiveStrategyEdits === 'boolean') {
+        setAllowLiveEdits(data.allowLiveStrategyEdits)
+      }
     } catch (e: any) {
       setError(e.message || 'Failed to load configuration universes')
     }
@@ -175,6 +184,10 @@ export default function App() {
   // Load strategy config details from backend when selected strategy changes
   useEffect(() => {
     if (config.strategyId <= 0) return
+    if (skipNextStrategyFetchRef.current) {
+      skipNextStrategyFetchRef.current = false
+      return
+    }
     let active = true
     setError(null)
     setSuccess(null)
@@ -400,6 +413,9 @@ export default function App() {
 
   function loadStrategy(s: SavedStrategy) {
     const normalized = normalizeConfig(s.config)
+    if (normalized.strategyId !== config.strategyId) {
+      skipNextStrategyFetchRef.current = true
+    }
     setConfig(normalized)
     setBaselineConfig(normalized)
     setShowSaved(false)
@@ -411,6 +427,9 @@ export default function App() {
 
   function loadHistoryEntry(entry: RunHistoryEntry) {
     const normalized = normalizeConfig(entry.config)
+    if (normalized.strategyId !== config.strategyId) {
+      skipNextStrategyFetchRef.current = true
+    }
     setConfig(normalized)
     setShowHistory(false)
     setResult(null)
@@ -485,6 +504,7 @@ export default function App() {
             strategies={strategies}
             onManageStrategies={() => setShowManage(true)}
             isLive={isLive}
+            allowLiveEdits={allowLiveEdits}
             onSave={saveStrategyChanges}
             saving={saving}
             universes={universes}

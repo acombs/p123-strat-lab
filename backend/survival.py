@@ -3,12 +3,9 @@
 Answers the questions a headline Sharpe cannot: how wide is its confidence interval, how
 much of it is explained by the number of configurations tried, and can the strategy pay
 for its own trading. Pure numpy/math — no scipy.
-
-References (formulas as implemented in the experienced-quant-investor skill's dsr.py):
-  - Lo (2002): standard error of the Sharpe ratio under non-normality.
-  - Bailey & Lopez de Prado (2012, 2014): Probabilistic Sharpe Ratio, Deflated Sharpe
-    Ratio, Minimum Track Record Length, Minimum Backtest Length.
 """
+
+from __future__ import annotations
 
 import math
 from typing import Optional
@@ -17,6 +14,7 @@ import numpy as np
 
 EULER = 0.5772156649015329
 TRADING_DAYS = 252
+MAX_TRIALS = 1_000_000
 
 
 # ── Normal distribution helpers (no scipy) ───────────────────────────────────
@@ -72,11 +70,12 @@ def psr(sr: float, n: int, sr_benchmark: float = 0.0, skew: float = 0.0, kurt: f
 
 def expected_max_sharpe(trials: int, sr_variance: float = 1.0) -> float:
     """E[max of `trials` noise Sharpes] (Bailey et al. extreme-value approximation)."""
+    trials = min(max(1, int(trials)), MAX_TRIALS)
     if trials < 2:
         return 0.0
     z1 = norm_ppf(1.0 - 1.0 / trials)
     z2 = norm_ppf(1.0 - 1.0 / (trials * math.e))
-    return math.sqrt(sr_variance) * ((1.0 - EULER) * z1 + EULER * z2)
+    return math.sqrt(max(sr_variance, 0.0)) * ((1.0 - EULER) * z1 + EULER * z2)
 
 
 def min_track_record_length(sr: float, sr_benchmark: float = 0.0, confidence: float = 0.95,
@@ -95,7 +94,7 @@ def min_backtest_length(trials: int, sr_annual: float = 1.0) -> float:
     return (expected_max_sharpe(trials) / sr_annual) ** 2
 
 
-def max_trials_for(years: float, sr_annual: float = 1.0, hi: int = 1_000_000) -> int:
+def max_trials_for(years: float, sr_annual: float = 1.0, hi: int = MAX_TRIALS) -> int:
     """Largest trial count whose MinBTL still fits in `years` (inverse of min_backtest_length)."""
     if years <= 0 or sr_annual <= 0:
         return 1
@@ -112,10 +111,17 @@ def max_trials_for(years: float, sr_annual: float = 1.0, hi: int = 1_000_000) ->
 # ── Series moments ───────────────────────────────────────────────────────────
 
 def daily_returns(equity_curve: list[dict], key: str = "portfolio") -> np.ndarray:
-    vals = np.asarray([p[key] for p in equity_curve if p.get(key) is not None], dtype=float)
+    vals = np.asarray(
+        [
+            float(p[key]) for p in equity_curve
+            if p.get(key) is not None and math.isfinite(float(p[key])) and float(p[key]) > 0
+        ],
+        dtype=np.float64,
+    )
     if len(vals) < 3:
-        return np.array([])
-    return vals[1:] / vals[:-1] - 1.0
+        return np.array([], dtype=np.float64)
+    rets = vals[1:] / vals[:-1] - 1.0
+    return rets[np.isfinite(rets)]
 
 
 def moments(r: np.ndarray) -> dict:
@@ -124,12 +130,14 @@ def moments(r: np.ndarray) -> dict:
         return {"n": n, "mean": None, "sd": None, "skew": 0.0, "kurt": 3.0, "ar1": None}
     mean = float(r.mean())
     sd = float(r.std(ddof=1))
-    if sd <= 0:
+    if not (math.isfinite(sd) and sd > 0):
         return {"n": n, "mean": mean, "sd": sd, "skew": 0.0, "kurt": 3.0, "ar1": None}
     z = (r - mean) / sd
     skew = float((z ** 3).mean())
     kurt = float((z ** 4).mean())  # raw kurtosis, normal = 3
     ar1 = float(np.corrcoef(r[:-1], r[1:])[0, 1]) if n > 3 else None
+    if ar1 is not None and not math.isfinite(ar1):
+        ar1 = None
     return {"n": n, "mean": mean, "sd": sd, "skew": skew, "kurt": kurt, "ar1": ar1}
 
 
@@ -143,22 +151,19 @@ def _r(x, nd=3):
 
 def dsr_block(sr_daily: float, n: int, skew: float, kurt: float, trials: int) -> dict:
     """Trial-dependent part of the survival stats; recomputed when the trial count changes."""
-    trials = max(1, int(trials))
+    trials = min(max(1, int(trials)), MAX_TRIALS)
     ann = math.sqrt(TRADING_DAYS)
     years = n / TRADING_DAYS
     sr_annual = sr_daily * ann
     se = sharpe_se_lo(sr_daily, n, skew, kurt)
-    threshold = expected_max_sharpe(trials, se ** 2)  # per-period, sampling-variance scaled
-    out = {
+    threshold = expected_max_sharpe(trials, se ** 2) if math.isfinite(se) else 0.0
+    return {
         "trials": trials,
         "dsr": _r(psr(sr_daily, n, threshold, skew, kurt)),
         "expectedMaxSharpe": _r(threshold * ann),
-        # Years of backtest needed for this Sharpe to be meaningful given `trials`, and
-        # the largest trial count this backtest length can honestly support (Bailey et al.).
         "minBacktestYears": _r(min_backtest_length(trials, sr_annual), 1) if sr_annual > 0 else None,
         "maxTrialsForLength": max_trials_for(years, sr_annual) if sr_annual > 0 else None,
     }
-    return out
 
 
 def survival_stats(equity_curve: list[dict], trials: int,
@@ -178,38 +183,31 @@ def survival_stats(equity_curve: list[dict], trials: int,
     se = sharpe_se_lo(sr_daily, n, m["skew"], m["kurt"])
     mtrl_days = min_track_record_length(sr_daily, 0.0, 0.95, m["skew"], m["kurt"])
 
-    breakeven_bps = None
+    # With one-way annual turnover T, total traded volume (buys + sells) is 2*T.
+    # Therefore break-even ONE-WAY cost per side = CAGR / (2 * T), and
+    # break-even ROUND-TRIP cost (buy + sell combined) = CAGR / T.
+    breakeven_oneway_bps = None
+    breakeven_roundtrip_bps = None
     if turnover_pct is not None and turnover_pct > 0 and cagr_pct is not None:
-        # break-even round-trip cost = annual return / (2 × one-way annual turnover)
-        breakeven_bps = (cagr_pct / 100.0) / (2.0 * turnover_pct / 100.0) * 10000.0
+        breakeven_oneway_bps = (cagr_pct / 100.0) / (2.0 * turnover_pct / 100.0) * 10000.0
+        breakeven_roundtrip_bps = (cagr_pct / 100.0) / (turnover_pct / 100.0) * 10000.0
 
     block = {
-        # inputs, kept so the frontend can ask for a DSR recompute at a different trial count
         "n": n,
         "years": _r(n / TRADING_DAYS, 2),
         "srDaily": sr_daily,
         "skew": _r(m["skew"]),
         "kurt": _r(m["kurt"]),
         "ar1": _r(m["ar1"]),
-        # inference on the computed (rf = 0, daily, ×√252) Sharpe
         "sharpeComputed": _r(sr_daily * ann),
         "sharpeSE": _r(se * ann),
         "sharpeCiLo": _r((sr_daily - 1.96 * se) * ann),
         "sharpeCiHi": _r((sr_daily + 1.96 * se) * ann),
         "psr": _r(psr(sr_daily, n, 0.0, m["skew"], m["kurt"])),
         "minTrackRecordYears": _r(mtrl_days / TRADING_DAYS, 1) if math.isfinite(mtrl_days) else None,
-        "breakevenBps": _r(breakeven_bps, 1),
+        # One-way break-even cost per side (bps)
+        "breakevenBps": _r(breakeven_oneway_bps, 1),
+        "breakevenRoundTripBps": _r(breakeven_roundtrip_bps, 1),
     }
     block.update(dsr_block(sr_daily, n, m["skew"], m["kurt"], trials))
     return block
-
-
-if __name__ == "__main__":
-    # Self-checks against the worked anchors in the skill's dsr.py --selftest.
-    se = sharpe_se_lo(1.9 / math.sqrt(12), 168) * math.sqrt(12)
-    assert abs(se - 0.287) < 0.01, se
-    assert abs(min_backtest_length(45, 1.0) - 5.0) < 0.1
-    assert abs(min_backtest_length(7, 1.0) - 1.9) < 0.1
-    assert abs(norm_ppf(0.975) - 1.959964) < 1e-6
-    assert abs(norm_cdf(1.959964) - 0.975) < 1e-6
-    print("survival self-test ok")

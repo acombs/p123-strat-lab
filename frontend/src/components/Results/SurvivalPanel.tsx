@@ -148,7 +148,7 @@ export default function SurvivalPanel({ survival, strategyId }: Props) {
           <span className="metric-label">Break-even Cost</span>
           <span className={`metric-value ${beClass}`}>{fmt(be, 0, ' bps')}</span>
           <span className="text-[11px] text-slate-500 dark:text-slate-400">
-            round-trip, from CAGR ÷ 2×turnover
+            one-way / side, from CAGR ÷ 2×turnover
           </span>
         </div>
       </div>
