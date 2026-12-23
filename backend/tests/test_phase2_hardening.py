@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -499,6 +500,70 @@ class TestMathPerformanceAndReliability(unittest.TestCase):
             storage.save_json("compact_test", {"a": 1, "b": [2, 3]})
         uploaded_text = fake_blob.upload_from_string.call_args.args[0]
         self.assertEqual(uploaded_text, '{"a":1,"b":[2,3]}')
+
+    def test_p123_timeout_504_rerun_timeout_and_async_backtest_polling(self):
+        # 1. ReadTimeout maps cleanly to HTTP 504 with timeout detail (distinct from 502 connection error)
+        with patch.object(main._P123_HTTP, "request", side_effect=requests.ReadTimeout("slow")), \
+             patch.object(main, "_bearer_token", return_value="tok"):
+            with self.assertRaises(HTTPException) as ctx:
+                main.p123_post("/strategy/1/rerun", {}, timeout=(15, 900))
+            self.assertEqual(ctx.exception.status_code, 504)
+            self.assertIn("900s", str(ctx.exception.detail))
+
+        # 2. _run_rerun passes (connect, P123_RERUN_TIMEOUT) to /rerun
+        seen_timeouts = []
+
+        def fake_post(ep, payload, timeout=(15, 120)):
+            seen_timeouts.append((ep, timeout))
+            return {}
+
+        req = main.BacktestRequest(strategyId=10, startDate="2005-01-01", endDate="2025-12-31")
+        with patch.object(main, "p123_post", side_effect=fake_post), \
+             patch.object(main, "p123_get", return_value={"dailyPerf": {}, "stats": {}, "summary": {}}):
+            main._run_rerun(99, {"rebalance": {"sizingMethod": "DYNAMIC"}}, req, "DYNAMIC")
+        self.assertEqual(seen_timeouts, [("/strategy/99/rerun", (main.P123_CONNECT_TIMEOUT, main.P123_RERUN_TIMEOUT))])
+        self.assertGreaterEqual(main.P123_RERUN_TIMEOUT, 900)
+
+        # 3. Async /api/backtest/start -> poll /api/backtest/status/{job_id} -> done
+        main._BACKTEST_JOBS.clear()
+        main._BACKTEST_ACTIVE_ID = None
+        gate = threading.Event()
+
+        def fake_exec(r, target_ts=None, lightweight=False):
+            gate.wait(timeout=5)
+            return {"equityCurve": [], "annualReturns": [], "metrics": {"cagr": 12.3}, "quota": main.QUOTA_STATE}
+
+        with patch.object(main, "_load_strategies_list", return_value=[{"id": 10, "name": "S"}]), \
+             patch.object(main, "_load_settings", return_value={"shadowSimId": 99, "shadowSimIdStatic": None}), \
+             patch.object(main, "_execute_shadow_backtest", side_effect=fake_exec):
+            started = main.start_backtest(req)
+            jid = started["jobId"]
+            self.assertEqual(started["state"], "running")
+
+            # Concurrent second start while running returns 409
+            with self.assertRaises(HTTPException) as c409:
+                main.start_backtest(req)
+            self.assertEqual(c409.exception.status_code, 409)
+
+            running = main.backtest_status(jid)
+            self.assertEqual(running["state"], "running")
+            self.assertIsInstance(running["elapsedSec"], float)
+
+            gate.set()
+            final = None
+            for _ in range(50):
+                final = main.backtest_status(jid)
+                if final["state"] != "running":
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(final)
+            self.assertEqual(final["state"], "done")
+            self.assertEqual(final["result"]["metrics"]["cagr"], 12.3)
+
+        # Invalid job id returns 400
+        with self.assertRaises(HTTPException) as c400:
+            main.backtest_status("../bad")
+        self.assertEqual(c400.exception.status_code, 400)
 
 
 if __name__ == "__main__":

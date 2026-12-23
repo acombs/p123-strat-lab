@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import threading
 import time
 from collections import defaultdict, deque
@@ -37,6 +38,9 @@ load_dotenv(Path(__file__).parent / ".env", override=not auth.is_cloud_mode())
 P123_API_ID = os.environ.get("P123_API_ID", "")
 P123_API_KEY = os.environ.get("P123_API_KEY", "")
 P123_BASE_URL = "https://api.portfolio123.com"
+# Multi-decade Portfolio123 reruns can take 5-15 minutes synchronously.
+P123_RERUN_TIMEOUT = max(60, int(os.environ.get("P123_RERUN_TIMEOUT", "900")))
+P123_CONNECT_TIMEOUT = 15
 
 # Live strategy trading-system edits are disabled by default as defense-in-depth.
 ALLOW_LIVE_STRATEGY_EDITS = (
@@ -221,10 +225,11 @@ def _p123_request(
     endpoint: str,
     payload: Optional[dict] = None,
     params: Optional[dict] = None,
-    timeout: int = 120,
+    timeout: Union[int, float, tuple[float, float]] = (P123_CONNECT_TIMEOUT, 120),
 ) -> Any:
     """Serialized, pooled P123 HTTP call with 401 token invalidation & single retry."""
     r = None
+    read_timeout = timeout[1] if isinstance(timeout, tuple) else timeout
     with _P123_LOCK:
         for attempt in range(2):
             token = _bearer_token()
@@ -236,6 +241,15 @@ def _p123_request(
                     json=payload,
                     params=params,
                     timeout=timeout,
+                )
+            except requests.Timeout as e:
+                log.error("Portfolio123 timeout (%ss) on %s %s: %s", read_timeout, method, endpoint, e)
+                raise HTTPException(
+                    status_code=504,
+                    detail=(
+                        f"Portfolio123 timed out after {int(read_timeout)}s while running this request. "
+                        "Long date ranges or complex rules can exceed the server limit — try a shorter window or retry."
+                    ),
                 )
             except requests.RequestException as e:
                 log.error("Portfolio123 request error on %s %s: %s", method, endpoint, e)
@@ -266,11 +280,19 @@ def _p123_request(
     return data
 
 
-def p123_post(endpoint: str, payload: dict) -> Any:
-    return _p123_request("POST", endpoint, payload=payload)
+def p123_post(
+    endpoint: str,
+    payload: dict,
+    timeout: Union[int, float, tuple[float, float]] = (P123_CONNECT_TIMEOUT, 120),
+) -> Any:
+    return _p123_request("POST", endpoint, payload=payload, timeout=timeout)
 
 
-def p123_get(endpoint: str, params: Optional[dict] = None, timeout: int = 120) -> Any:
+def p123_get(
+    endpoint: str,
+    params: Optional[dict] = None,
+    timeout: Union[int, float, tuple[float, float]] = (P123_CONNECT_TIMEOUT, 120),
+) -> Any:
     return _p123_request("GET", endpoint, params=params, timeout=timeout)
 
 
@@ -982,7 +1004,11 @@ def _run_rerun(
     }
 
     try:
-        p123_post(f"/strategy/{run_id}/rerun", rerun_payload)
+        p123_post(
+            f"/strategy/{run_id}/rerun",
+            rerun_payload,
+            timeout=(P123_CONNECT_TIMEOUT, P123_RERUN_TIMEOUT),
+        )
     except HTTPException as he:
         if "Only StrategySim supported" in str(he.detail):
             raise HTTPException(
@@ -994,7 +1020,7 @@ def _run_rerun(
     # Invalidate cached transactions for this sim_id so Monte Carlo / Trades tab never read stale trades!
     _invalidate_trans_cache(run_id)
 
-    raw_results = p123_get(f"/strategy/{run_id}")
+    raw_results = p123_get(f"/strategy/{run_id}", timeout=(P123_CONNECT_TIMEOUT, 180))
     return build_response(raw_results, trials=trials, lightweight=lightweight)
 
 
@@ -1054,6 +1080,162 @@ def _execute_shadow_backtest(
 @app.post("/api/backtest")
 def run_backtest(req: BacktestRequest):
     return _execute_shadow_backtest(req, target_ts=None, lightweight=False)
+
+
+# ── Async backtest jobs (avoids browser / NAT idle timeouts on long runs) ────
+_BACKTEST_LOCK = threading.Lock()
+_BACKTEST_JOBS: dict[str, dict[str, Any]] = {}
+_BACKTEST_ACTIVE_ID: Optional[str] = None
+_BACKTEST_JOB_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_BACKTEST_JOBS_MAX = 8
+_BACKTEST_RESULTS_KEEP = 2
+
+
+def _backtest_job_view(job: dict[str, Any]) -> dict[str, Any]:
+    elapsed = (
+        round(time.monotonic() - job["startedMono"], 1)
+        if job["state"] == "running"
+        else job["elapsedSec"]
+    )
+    return {
+        "jobId": job["jobId"],
+        "state": job["state"],
+        "strategyId": job["strategyId"],
+        "startDate": job["startDate"],
+        "endDate": job["endDate"],
+        "startedAt": job["startedAt"],
+        "finishedAt": job["finishedAt"],
+        "elapsedSec": elapsed,
+        "result": job["result"],
+        "error": job["error"],
+        "statusCode": job["statusCode"],
+        "quota": QUOTA_STATE,
+    }
+
+
+def _prune_backtest_jobs_locked() -> None:
+    # Keep at most _BACKTEST_JOBS_MAX entries and trim heavy result payloads on older jobs.
+    while len(_BACKTEST_JOBS) > _BACKTEST_JOBS_MAX:
+        oldest_key = next(iter(_BACKTEST_JOBS))
+        if oldest_key == _BACKTEST_ACTIVE_ID:
+            break
+        _BACKTEST_JOBS.pop(oldest_key, None)
+    done_with_results = [
+        jid for jid, j in _BACKTEST_JOBS.items()
+        if j["state"] == "done" and j["result"] is not None
+    ]
+    for jid in done_with_results[:-_BACKTEST_RESULTS_KEEP]:
+        _BACKTEST_JOBS[jid]["result"] = None
+
+
+def _backtest_worker(job_id: str, req: BacktestRequest) -> None:
+    global _BACKTEST_ACTIVE_ID
+    try:
+        res = _execute_shadow_backtest(req, target_ts=None, lightweight=False)
+        with _BACKTEST_LOCK:
+            job = _BACKTEST_JOBS.get(job_id)
+            if job is not None:
+                job["state"] = "done"
+                job["result"] = res
+                job["finishedAt"] = _utc_now_iso()
+                job["elapsedSec"] = round(time.monotonic() - job["startedMono"], 1)
+            if _BACKTEST_ACTIVE_ID == job_id:
+                _BACKTEST_ACTIVE_ID = None
+            _prune_backtest_jobs_locked()
+    except HTTPException as he:
+        with _BACKTEST_LOCK:
+            job = _BACKTEST_JOBS.get(job_id)
+            if job is not None:
+                job["state"] = "error"
+                job["error"] = str(he.detail)
+                job["statusCode"] = he.status_code
+                job["finishedAt"] = _utc_now_iso()
+                job["elapsedSec"] = round(time.monotonic() - job["startedMono"], 1)
+            if _BACKTEST_ACTIVE_ID == job_id:
+                _BACKTEST_ACTIVE_ID = None
+    except Exception as e:
+        log.error("Async backtest job %s failed: %s", job_id, e, exc_info=True)
+        with _BACKTEST_LOCK:
+            job = _BACKTEST_JOBS.get(job_id)
+            if job is not None:
+                job["state"] = "error"
+                job["error"] = "Backtest failed — see server logs."
+                job["statusCode"] = 500
+                job["finishedAt"] = _utc_now_iso()
+                job["elapsedSec"] = round(time.monotonic() - job["startedMono"], 1)
+            if _BACKTEST_ACTIVE_ID == job_id:
+                _BACKTEST_ACTIVE_ID = None
+
+
+@app.post("/api/backtest/start", status_code=202)
+def start_backtest(req: BacktestRequest):
+    global _BACKTEST_ACTIVE_ID
+    _assert_registered_strategy(req.strategyId)
+    settings = _load_settings()
+    if not (settings.get("shadowSimId") or settings.get("shadowSimIdStatic")):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "No shadow sim configured in Settings. Create a scratch Simulation (SIM) on "
+                "Portfolio123 and set its ID in Settings so backtests never overwrite real strategies."
+            ),
+        )
+
+    with _PERTURB_LOCK:
+        if _PERTURB_STATE.get("state") == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="A perturbation job is currently running on the shadow sim — wait for it to finish or cancel it first.",
+            )
+    with _BACKTEST_LOCK:
+        if _BACKTEST_ACTIVE_ID and _BACKTEST_JOBS.get(_BACKTEST_ACTIVE_ID, {}).get("state") == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="A backtest is already running on the shadow sim — wait for it to finish.",
+            )
+        job_id = secrets.token_hex(8)
+        started_at = _utc_now_iso()
+        _BACKTEST_JOBS[job_id] = {
+            "jobId": job_id,
+            "state": "running",
+            "strategyId": req.strategyId,
+            "startDate": req.startDate,
+            "endDate": req.endDate,
+            "startedAt": started_at,
+            "startedMono": time.monotonic(),
+            "finishedAt": None,
+            "elapsedSec": 0.0,
+            "result": None,
+            "error": None,
+            "statusCode": None,
+        }
+        _BACKTEST_ACTIVE_ID = job_id
+        _prune_backtest_jobs_locked()
+
+    threading.Thread(target=_backtest_worker, args=(job_id, req), daemon=True).start()
+    return {"jobId": job_id, "state": "running", "startedAt": started_at}
+
+
+@app.get("/api/backtest/status")
+def latest_backtest_status():
+    with _BACKTEST_LOCK:
+        if _BACKTEST_ACTIVE_ID and _BACKTEST_ACTIVE_ID in _BACKTEST_JOBS:
+            return _backtest_job_view(_BACKTEST_JOBS[_BACKTEST_ACTIVE_ID])
+        if _BACKTEST_JOBS:
+            latest = list(_BACKTEST_JOBS.values())[-1]
+            return _backtest_job_view(latest)
+    return {"state": "idle", "quota": QUOTA_STATE}
+
+
+@app.get("/api/backtest/status/{job_id}")
+def backtest_status(job_id: str):
+    if not _BACKTEST_JOB_ID_RE.match(job_id):
+        raise HTTPException(status_code=400, detail="Invalid backtest job id.")
+    with _BACKTEST_LOCK:
+        job = _BACKTEST_JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Backtest job not found (the server may have restarted).")
+        return _backtest_job_view(job)
 
 
 @app.post("/api/strategies/{strategy_id}/commit")
@@ -1358,6 +1540,12 @@ def perturb_start(req: PerturbStartRequest):
             detail="Perturbation testing requires a shadow sim in Settings.",
         )
 
+    with _BACKTEST_LOCK:
+        if _BACKTEST_ACTIVE_ID and _BACKTEST_JOBS.get(_BACKTEST_ACTIVE_ID, {}).get("state") == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="A backtest is currently running on the shadow sim — wait for it to finish first.",
+            )
     with _PERTURB_LOCK:
         if _PERTURB_STATE.get("state") == "running":
             raise HTTPException(status_code=409, detail="A perturbation job is already running.")
@@ -1534,7 +1722,11 @@ def _fetch_transactions_cached(sim_id: int, start: str, end: str) -> list[dict]:
         if cached is not None:
             return cached
 
-    data = p123_get(f"/strategy/{sim_id}/transactions", params={"start": start, "end": end})
+    data = p123_get(
+        f"/strategy/{sim_id}/transactions",
+        params={"start": start, "end": end},
+        timeout=(P123_CONNECT_TIMEOUT, 180),
+    )
     trans = data.get("trans", []) if isinstance(data, dict) else (data or [])
 
     with _TRANS_CACHE_LOCK:

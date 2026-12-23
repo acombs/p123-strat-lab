@@ -137,6 +137,7 @@ gc beta run deploy "${SERVICE}" \
   --min-instances 0 \
   --max-instances 1 \
   --concurrency 8 \
+  --timeout 900 \
   --no-cpu-throttling \
   --iap \
   --no-invoker-iam-check \

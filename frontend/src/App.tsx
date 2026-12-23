@@ -54,6 +54,30 @@ const DEFAULT_CONFIG: StrategyConfig = {
 
 const HISTORY_KEY = 'p123_run_history'
 const HISTORY_LIMIT = 20
+const ACTIVE_BACKTEST_KEY = 'p123_active_backtest'
+
+interface ActiveBacktestJob {
+  jobId: string
+  config: StrategyConfig
+  startedAtMs: number
+}
+
+function loadActiveBacktest(): ActiveBacktestJob | null {
+  try {
+    const raw = sessionStorage.getItem(ACTIVE_BACKTEST_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed.jobId === 'string' && parsed.config) return parsed
+    return null
+  } catch { return null }
+}
+
+function saveActiveBacktest(job: ActiveBacktestJob | null) {
+  try {
+    if (!job) sessionStorage.removeItem(ACTIVE_BACKTEST_KEY)
+    else sessionStorage.setItem(ACTIVE_BACKTEST_KEY, JSON.stringify(job))
+  } catch { /* ignore storage errors */ }
+}
 
 function loadHistory(): RunHistoryEntry[] {
   try { return JSON.parse(localStorage.getItem(HISTORY_KEY) ?? '[]') }
@@ -71,6 +95,7 @@ export default function App() {
   const [result, setResult] = useState<BacktestResult | null>(null)
 
   const [loading, setLoading] = useState(false)
+  const [elapsedSec, setElapsedSec] = useState(0)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
@@ -88,6 +113,8 @@ export default function App() {
   const [quota, setQuota] = useState<QuotaInfo | null>(null)
   const [history, setHistory] = useState<RunHistoryEntry[]>(loadHistory)
   const skipNextStrategyFetchRef = useRef(false)
+  const pollCancelRef = useRef<(() => void) | null>(null)
+  const runStartMsRef = useRef<number>(0)
 
   const selectedStrategy = strategies.find((s) => s.value === config.strategyId)
   const isLive = selectedStrategy ? selectedStrategy.isLive : false
@@ -110,12 +137,36 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload)
   }, [config, baselineConfig])
 
-  // Fetch data on mount
+  // Fetch data on mount & resume any in-flight async backtest after a reload
   useEffect(() => {
     fetchStrategies()
     fetchUniverses()
     refreshQuota()
+    const active = loadActiveBacktest()
+    if (active) {
+      pollBacktestJob(active.jobId, normalizeConfig(active.config), active.startedAtMs)
+    }
+    return () => {
+      if (pollCancelRef.current) pollCancelRef.current()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // Live 1-second elapsed timer while a backtest is running
+  useEffect(() => {
+    if (!loading) {
+      setElapsedSec(0)
+      return
+    }
+    const tick = () => {
+      if (runStartMsRef.current > 0) {
+        setElapsedSec(Math.max(0, Math.floor((Date.now() - runStartMsRef.current) / 1000)))
+      }
+    }
+    tick()
+    const id = window.setInterval(tick, 1000)
+    return () => window.clearInterval(id)
+  }, [loading])
 
   async function refreshQuota() {
     try {
@@ -231,27 +282,113 @@ export default function App() {
     pushHistory(cfg, data)
   }
 
-  async function runBacktest() {
+  async function pollBacktestJob(jobId: string, runCfg: StrategyConfig, startedAtMs: number) {
+    if (pollCancelRef.current) pollCancelRef.current()
+    let cancelled = false
+    pollCancelRef.current = () => { cancelled = true }
+
+    runStartMsRef.current = startedAtMs
     setLoading(true)
     setError(null)
     setSuccess(null)
     setWarning(null)
     setResult(null)
+
+    let transientErrors = 0
     try {
-      const resp = await fetch('/api/backtest', {
+      while (!cancelled) {
+        let resp: Response
+        try {
+          resp = await fetch(`/api/backtest/status/${encodeURIComponent(jobId)}`)
+        } catch {
+          transientErrors++
+          if (transientErrors >= 6) {
+            throw new Error('Lost connection while waiting for backtest status. Check History or try again.')
+          }
+          await new Promise((r) => setTimeout(r, 3000))
+          continue
+        }
+
+        if (resp.status === 404) {
+          saveActiveBacktest(null)
+          throw new Error('Backtest job is no longer available (the server may have restarted).')
+        }
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({ detail: resp.statusText }))
+          if (resp.status >= 500 && transientErrors < 5) {
+            transientErrors++
+            await new Promise((r) => setTimeout(r, 3000))
+            continue
+          }
+          throw new Error(err.detail || 'Failed to check backtest status')
+        }
+
+        transientErrors = 0
+        const status = await resp.json()
+        if (typeof status.elapsedSec === 'number') {
+          runStartMsRef.current = Date.now() - status.elapsedSec * 1000
+          setElapsedSec(Math.floor(status.elapsedSec))
+        }
+        if (status.quota && status.quota.quotaRemaining !== null) {
+          setQuota(status.quota)
+        }
+
+        if (status.state === 'done') {
+          saveActiveBacktest(null)
+          if (status.result) {
+            applyRunResult(runCfg, status.result as BacktestResult)
+          } else {
+            throw new Error('Backtest finished, but its result payload was already evicted from memory.')
+          }
+          return
+        }
+        if (status.state === 'error') {
+          saveActiveBacktest(null)
+          throw new Error(status.error || 'Backtest failed')
+        }
+
+        await new Promise((r) => setTimeout(r, 2000))
+      }
+    } catch (e: unknown) {
+      if (!cancelled) {
+        saveActiveBacktest(null)
+        setError(e instanceof Error ? e.message : 'Unknown error')
+      }
+    } finally {
+      if (!cancelled) {
+        setLoading(false)
+        pollCancelRef.current = null
+      }
+    }
+  }
+
+  async function runBacktest() {
+    const runCfg = normalizeConfig(config)
+    setLoading(true)
+    runStartMsRef.current = Date.now()
+    setElapsedSec(0)
+    setError(null)
+    setSuccess(null)
+    setWarning(null)
+    setResult(null)
+    try {
+      const resp = await fetch('/api/backtest/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(config),
+        body: JSON.stringify(runCfg),
       })
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ detail: resp.statusText }))
-        throw new Error(err.detail || 'Backtest failed')
+        throw new Error(err.detail || 'Backtest failed to start')
       }
-      const data: BacktestResult = await resp.json()
-      applyRunResult(config, data)
+      const started = await resp.json()
+      const jobId: string = started.jobId
+      const startedAtMs = Date.now()
+      saveActiveBacktest({ jobId, config: runCfg, startedAtMs })
+      await pollBacktestJob(jobId, runCfg, startedAtMs)
     } catch (e: unknown) {
+      saveActiveBacktest(null)
       setError(e instanceof Error ? e.message : 'Unknown error')
-    } finally {
       setLoading(false)
     }
   }
@@ -492,7 +629,7 @@ export default function App() {
                 <span className="font-semibold">Success: </span>{success}
               </div>
             )}
-            <Results result={result} loading={loading} config={config} />
+            <Results result={result} loading={loading} elapsedSec={elapsedSec} config={config} />
           </div>
 
           {/* Bottom: Strategy Configuration Form */}

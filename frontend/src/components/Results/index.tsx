@@ -16,6 +16,7 @@ import AttributionPanel from './AttributionPanel'
 interface Props {
   result: BacktestResult | null
   loading: boolean
+  elapsedSec?: number
   config: StrategyConfig
 }
 
@@ -34,7 +35,7 @@ const TABS: { key: ChartTab; label: string }[] = [
   { key: 'trades', label: 'Trades' },
 ]
 
-export default function Results({ result, loading, config }: Props) {
+export default function Results({ result, loading, elapsedSec, config }: Props) {
   const [activeTab, setActiveTab] = useState<ChartTab>('equity')
   // Keep visited data-fetching tabs mounted across tab switches (avoids
   // unmounting active perturbation pollers and prevents re-fetching trades/MC/attribution).
@@ -59,7 +60,7 @@ export default function Results({ result, loading, config }: Props) {
   if (loading) {
     return (
       <div className="card flex min-h-[480px] items-center justify-center p-12">
-        <Spinner size={56} />
+        <Spinner size={56} elapsedSec={elapsedSec} />
       </div>
     )
   }
